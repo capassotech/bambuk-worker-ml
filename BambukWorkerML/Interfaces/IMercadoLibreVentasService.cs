@@ -1,0 +1,23 @@
+using BambukWorkerML.Domain.Dtos.MercadoLibre.Pedidos;
+using BambukWorkerML.Domain.Dtos.MercadoLibre.Ventas;
+
+namespace BambukWorkerML.Interfaces;
+
+public interface IMercadoLibreVentasService
+{
+    Task<BillingInfoMLDto?> ObtenerBillingInfoAsync(
+        long ventaMeliId,
+        int idCuenta,
+        CancellationToken cancellationToken = default);
+
+    Task<VentaMLEnvioDetalleDto?> ObtenerEnvioDespachoAsync(
+        long ventaMeliId,
+        int idCuenta,
+        CancellationToken ct = default);
+
+    Task<bool> AgregarNotaVentaAsync(
+        long ventaMeliId,
+        int idCuenta,
+        string nota,
+        CancellationToken cancellationToken = default);
+}

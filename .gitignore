@@ -1,0 +1,30 @@
+## .NET
+bin/
+obj/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+.vs/
+*.swp
+
+## Publicaciones y builds
+publish/
+out/
+artifacts/
+
+## Logs
+logs/
+*.log
+
+## Configuración local con secretos
+appsettings.Production.json
+appsettings.Local.json
+
+## Rider / VS Code / Visual Studio
+.idea/
+.vscode/
+*.DotSettings.user
+
+## macOS
+.DS_Store
