@@ -15,27 +15,21 @@ using Serilog;
 
 var builder = Host.CreateApplicationBuilder(args);
 
-// ─── Logging ───────────────────────────────────────────────────────────────
 builder.Services.AddSerilog(config =>
     config.ReadFrom.Configuration(builder.Configuration));
 
-// ─── EF Core — solo para la tabla Jobs ────────────────────────────────────
 builder.Services.AddDbContext<WorkerDbContext>(options =>
     options.UseSqlServer(builder.Configuration.GetConnectionString("BambukDB")));
 
-// ─── SQL connection factory (para GenerarRemitoMLService) ──────────────────
 builder.Services.AddScoped<ISqlConnectionFactory, SqlConnectionFactory>();
 
-// ─── Settings ──────────────────────────────────────────────────────────────
 builder.Services.Configure<AndretichApiSettings>(
-    builder.Configuration.GetSection("AndretichApi"));
+    builder.Configuration.GetSection("ServiciosAndretichAPI"));
 builder.Services.Configure<MercadoLibreSettings>(
     builder.Configuration.GetSection("MercadoLibre"));
 
-// ─── MercadoLibre token provider — Singleton (semáforos compartidos) ───────
 builder.Services.AddSingleton<IMercadoLibreTokenProvider, MercadoLibreTokenProvider>();
 
-// ─── HTTP client hacia Andretich (timeout largo por Paljet) ───────────────
 builder.Services.AddHttpClient<IAndretichService, AndretichService>((sp, client) =>
 {
     var settings = sp.GetRequiredService<IOptions<AndretichApiSettings>>().Value;
@@ -43,7 +37,6 @@ builder.Services.AddHttpClient<IAndretichService, AndretichService>((sp, client)
     client.Timeout = TimeSpan.FromSeconds(settings.TimeoutSeconds);
 });
 
-// ─── HTTP client hacia MercadoLibre API ───────────────────────────────────
 builder.Services.AddHttpClient<IMercadoLibreVentasService, MercadoLibreVentasService>((sp, client) =>
 {
     var settings = sp.GetRequiredService<IOptions<MercadoLibreSettings>>().Value;
@@ -51,7 +44,6 @@ builder.Services.AddHttpClient<IMercadoLibreVentasService, MercadoLibreVentasSer
     client.Timeout = TimeSpan.FromSeconds(30);
 });
 
-// ─── HTTP client hacia bambuk-api (notificaciones, best-effort) ───────────
 builder.Services.AddHttpClient<BambukApiNotifier>(client =>
 {
     client.BaseAddress = new Uri(builder.Configuration["BambukApi:BaseUrl"]!);
@@ -59,7 +51,6 @@ builder.Services.AddHttpClient<BambukApiNotifier>(client =>
     client.Timeout = TimeSpan.FromSeconds(10);
 });
 
-// ─── HTTP client hacia ServiciosAndretichAPI (Basic Auth) ──────────────────
 builder.Services.AddHttpClient<ServiciosAndretichClient>(client =>
 {
     client.BaseAddress = new Uri(builder.Configuration["ServiciosAndretichApi:BaseUrl"]!);
@@ -75,12 +66,10 @@ builder.Services.AddHttpClient<ServiciosAndretichClient>(client =>
     client.DefaultRequestHeaders.Add("EmpID", empId);
 });
 
-// ─── Servicios de dominio ──────────────────────────────────────────────────
 builder.Services.AddScoped<GenerarRemitoMLService>();
 builder.Services.AddScoped<GenerarRemitoHandler>();
 builder.Services.AddScoped<JobClaimService>();
 
-// ─── Workers (cada uno corre en su propio loop) ────────────────────────────
 builder.Services.AddHostedService<RemitosWorker>();
 builder.Services.AddHostedService<FacturasWorker>();
 

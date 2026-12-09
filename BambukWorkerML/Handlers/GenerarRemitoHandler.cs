@@ -5,9 +5,6 @@ using System.Text.Json;
 
 namespace BambukWorkerML.Handlers;
 
-/// <summary>
-/// Desempaqueta el payload de un job de tipo GenerarRemito y ejecuta GenerarRemitoMLService.
-/// </summary>
 public class GenerarRemitoHandler(
     GenerarRemitoMLService remitoService,
     ILogger<GenerarRemitoHandler> logger)

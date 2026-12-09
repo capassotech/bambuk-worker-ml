@@ -36,7 +36,6 @@ public class RemitosWorker(
 
     private async Task ProcesarProximoJobAsync(CancellationToken ct)
     {
-        // Scope por job para que el DbContext no acumule estado entre iteraciones
         await using var scope = scopeFactory.CreateAsyncScope();
         var claimService = scope.ServiceProvider.GetRequiredService<JobClaimService>();
         var notifier = scope.ServiceProvider.GetRequiredService<BambukApiNotifier>();
@@ -58,7 +57,7 @@ public class RemitosWorker(
 
             await claimService.CompletarAsync(job.Id, ct);
 
-            await notifier.NotificarJobCompletadoAsync(job.Id, job.Tipo, job.VentaMeliId!, resultados, ct);
+            await notifier.NotificarJobCompletadoAsync(job.Id, job.Tipo, job.VentaMeliId, job.UsuarioId, resultados, ct);
         }
         catch (Exception ex)
         {

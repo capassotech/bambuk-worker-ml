@@ -5,13 +5,14 @@ namespace BambukWorkerML.Services;
 
 public class BambukApiNotifier(HttpClient httpClient, ILogger<BambukApiNotifier> logger)
 {
-    public async Task NotificarJobCompletadoAsync(Guid jobId, string tipo, string ventaMeliId, object resultado, CancellationToken ct = default)
+    public async Task NotificarJobCompletadoAsync(Guid jobId, string tipo, string? ventaMeliId, int? usuarioId, object resultado, CancellationToken ct = default)
     {
         var payload = new
         {
             jobId,
             tipo,
             ventaMeliId,
+            usuarioId,
             resultado
         };
 
@@ -26,7 +27,6 @@ public class BambukApiNotifier(HttpClient httpClient, ILogger<BambukApiNotifier>
         }
         catch (Exception ex)
         {
-            // No tirar excepción — el job ya completó, la notificación es best-effort
             logger.LogWarning(ex, "No se pudo notificar a bambuk-api para job {JobId}. El resultado ya está en la BD.", jobId);
         }
     }

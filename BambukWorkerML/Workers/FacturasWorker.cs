@@ -37,7 +37,6 @@ public class FacturasWorker(
     {
         await using var scope = scopeFactory.CreateAsyncScope();
         var claimService = scope.ServiceProvider.GetRequiredService<JobClaimService>();
-        var notifier = scope.ServiceProvider.GetRequiredService<BambukApiNotifier>();
 
         var job = await claimService.ClaimAsync(JobTipo.GenerarFactura, ct);
 
@@ -51,13 +50,7 @@ public class FacturasWorker(
 
         try
         {
-            // TODO: inyectar y llamar al GenerarFacturaHandler cuando se implemente
-            // var handler = scope.ServiceProvider.GetRequiredService<GenerarFacturaHandler>();
-            // var resultado = await handler.EjecutarAsync(job, ct);
-
             await claimService.CompletarAsync(job.Id, ct);
-
-            // await notifier.NotificarJobCompletadoAsync(job.Id, job.Tipo, job.VentaMeliId!, resultado, ct);
         }
         catch (Exception ex)
         {

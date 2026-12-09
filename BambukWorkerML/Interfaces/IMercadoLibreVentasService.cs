@@ -20,4 +20,6 @@ public interface IMercadoLibreVentasService
         int idCuenta,
         string nota,
         CancellationToken cancellationToken = default);
+
+    Task<List<long>> ObtenerOrdenesCarritoAsync(long packId, int idCuenta, CancellationToken ct = default);
 }

@@ -3,6 +3,7 @@ using BambukWorkerML.Domain.Dtos.MercadoLibre.Documentos;
 using BambukWorkerML.Domain.Dtos.MercadoLibre.Pedidos;
 using BambukWorkerML.Interfaces;
 using Microsoft.Data.SqlClient;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 using System.Text;
 
@@ -12,6 +13,7 @@ public class GenerarRemitoMLService(
     ISqlConnectionFactory connectionFactory,
     IAndretichService andretichService,
     IMercadoLibreVentasService ventasService,
+    IConfiguration configuration,
     ILogger<GenerarRemitoMLService> logger)
 {
     private static readonly Dictionary<int, int> _accountMap = new()
@@ -23,6 +25,7 @@ public class GenerarRemitoMLService(
     };
 
     public const string MensajeYaProcesadas = "Todas las ventas ya fueron procesadas previamente.";
+    public const string MensajeVentaConFactura = "La venta ya tiene una factura generada. No se puede generar un remito.";
     public const string EstadoIncierto = "Incierto";
     public const string PrefijoResultadoIncierto = "Resultado incierto:";
     public const string PrefijoPendienteVerificacion = "Pendiente de verificación en Paljet:";
@@ -50,20 +53,31 @@ public class GenerarRemitoMLService(
         if (requests.Count == 0)
             return [new GenerarRemitoMLResultado { Error = MensajeYaProcesadas }];
 
+        (requests, var resultadosOmitidos) = await SepararVentasConFacturaAsync(requests, cancellationToken);
+
+        if (requests.Count == 0)
+            return resultadosOmitidos;
+
         var requestsCanceladas = requests.Where(r => EstadoVentaML.EsCancelada(r.VentaDetalle.EstadoVentaMeli)).ToList();
-        var resultadosCancelados = requestsCanceladas
+        resultadosOmitidos.AddRange(requestsCanceladas
             .Select(r => new GenerarRemitoMLResultado
             {
                 VentaMeliId = r.VentaDetalle.VentaMeliId.ToString(),
                 Error = EstadoVentaML.MensajeVentaCancelada
-            })
-            .ToList();
+            }));
 
         if (requestsCanceladas.Count > 0)
             requests = requests.Except(requestsCanceladas).ToList();
 
+        var carritosIncompletos = await VerificarCarritosCompletosAsync(requests, cancellationToken);
+        if (carritosIncompletos.Count > 0)
+        {
+            resultadosOmitidos.AddRange(carritosIncompletos.Select(c => c.Resultado));
+            requests = requests.Except(carritosIncompletos.Select(c => c.Request)).ToList();
+        }
+
         if (requests.Count == 0)
-            return resultadosCancelados;
+            return resultadosOmitidos;
 
         var idsBloqueo = requests
             .SelectMany(r => r.VentaDetalle.ObtenerIdsGrupo())
@@ -74,7 +88,7 @@ public class GenerarRemitoMLService(
 
         var bloqueo = await IntentarRegistrarProcesoAsync(idsBloqueo, idUsuario, cancellationToken);
         if (bloqueo.Error is not null)
-            return [.. resultadosCancelados, new GenerarRemitoMLResultado { Error = bloqueo.Error }];
+            return [.. resultadosOmitidos, new GenerarRemitoMLResultado { Error = bloqueo.Error }];
 
         bool exitoso = false;
         var idsInciertos = new HashSet<string>();
@@ -85,7 +99,15 @@ public class GenerarRemitoMLService(
             if (requests.Count == 0)
             {
                 exitoso = true;
-                return [.. resultadosCancelados, new GenerarRemitoMLResultado { Error = MensajeYaProcesadas }];
+                return [.. resultadosOmitidos, new GenerarRemitoMLResultado { Error = MensajeYaProcesadas }];
+            }
+
+            (requests, var conFacturaTrasBloqueo) = await SepararVentasConFacturaAsync(requests, cancellationToken);
+            resultadosOmitidos.AddRange(conFacturaTrasBloqueo);
+            if (requests.Count == 0)
+            {
+                exitoso = true;
+                return resultadosOmitidos;
             }
 
             if (!_accountMap.TryGetValue(requests[0].CuentaId, out var accountId))
@@ -104,7 +126,7 @@ public class GenerarRemitoMLService(
                 if (requests.Count == 0)
                 {
                     exitoso = true;
-                    return [.. resultadosCancelados, .. resultadosAsociados];
+                    return [.. resultadosOmitidos, .. resultadosAsociados];
                 }
             }
 
@@ -124,7 +146,7 @@ public class GenerarRemitoMLService(
                         sinRegistrar.NroRemito, sinRegistrar.VentaMeliId);
                 }
 
-                return [.. resultadosCancelados, .. resultados];
+                return [.. resultadosOmitidos, .. resultados];
             }
             catch (RemitoResultadoInciertoException ex)
             {
@@ -136,7 +158,7 @@ public class GenerarRemitoMLService(
 
                 return
                 [
-                    .. resultadosCancelados,
+                    .. resultadosOmitidos,
                     .. resultadosAsociados,
                     .. ex.ResultadosPrevios,
                     .. ex.Requests.Select(r => new GenerarRemitoMLResultado
@@ -157,10 +179,6 @@ public class GenerarRemitoMLService(
                 await MarcarProcesoComoFinalizadoAsync(idsInciertos.ToList(), EstadoIncierto, CancellationToken.None);
         }
     }
-
-    // ─────────────────────────────────────────────
-    // Verificación automática de intentos anteriores
-    // ─────────────────────────────────────────────
 
     private async Task<ResultadoVerificacion> VerificarRemitosPreviosAsync(
         List<ProcesarPedidoMLRequest> requests,
@@ -320,9 +338,46 @@ public class GenerarRemitoMLService(
         }
     }
 
-    // ─────────────────────────────────────────────
-    // Validaciones
-    // ─────────────────────────────────────────────
+    private async Task<List<(ProcesarPedidoMLRequest Request, GenerarRemitoMLResultado Resultado)>> VerificarCarritosCompletosAsync(
+        List<ProcesarPedidoMLRequest> requests, CancellationToken ct)
+    {
+        var incompletos = new List<(ProcesarPedidoMLRequest, GenerarRemitoMLResultado)>();
+
+        foreach (var req in requests)
+        {
+            if (req.Pedido.oCompra.PackId is not long packId || packId <= 0)
+                continue;
+
+            var ventaMeliId = req.VentaDetalle.VentaMeliId;
+            string motivo;
+            try
+            {
+                var ordenesML = await ventasService.ObtenerOrdenesCarritoAsync(packId, req.CuentaId, ct);
+                var faltantes = ControlCarritoRemitoML.OrdenesFaltantesEnCarrito(ordenesML, req.VentaDetalle.ObtenerIdsGrupo());
+                if (faltantes.Count == 0)
+                    continue;
+
+                motivo = $"Mercado Libre informa en el carrito {packId} la(s) orden(es) {string.Join(", ", faltantes)}, " +
+                         $"que no están incluidas en la venta {ventaMeliId}.";
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+            {
+                logger.LogWarning(ex, "No se pudo consultar el carrito {PackId} de la venta {VentaMeliId} en Mercado Libre.", packId, ventaMeliId);
+                motivo = $"no se pudo consultar en Mercado Libre el carrito {packId} para confirmar que la venta {ventaMeliId} " +
+                         $"esté completa ({ex.Message}).";
+            }
+
+            logger.LogWarning("Venta {VentaMeliId}: no se genera el remito, carrito {PackId} incompleto. {Motivo}", ventaMeliId, packId, motivo);
+            incompletos.Add((req, new GenerarRemitoMLResultado
+            {
+                VentaMeliId = ventaMeliId.ToString(),
+                Error = $"{ControlCarritoRemitoML.PrefijoCarritoIncompleto} {motivo} No se generó el remito para no emitirlo " +
+                        "con artículos faltantes. Volver a intentar en unos minutos, con la venta actualizada."
+            }));
+        }
+
+        return incompletos;
+    }
 
     private async Task<List<ProcesarPedidoMLRequest>> DepurarVentasAProcesarAsync(
         List<ProcesarPedidoMLRequest> requests, CancellationToken ct)
@@ -393,9 +448,73 @@ public class GenerarRemitoMLService(
         return conRemito;
     }
 
-    // ─────────────────────────────────────────────
-    // Bloqueo de concurrencia (ProcesosEnCurso)
-    // ─────────────────────────────────────────────
+    private async Task<(List<ProcesarPedidoMLRequest> Restantes, List<GenerarRemitoMLResultado> Rechazadas)> SepararVentasConFacturaAsync(
+        List<ProcesarPedidoMLRequest> requests, CancellationToken ct)
+    {
+        var ids = requests
+            .SelectMany(r => r.VentaDetalle.ObtenerIdsGrupo())
+            .Distinct()
+            .Select(id => id.ToString())
+            .ToList();
+
+        var conFactura = (await ObtenerVentasConFacturaAsync(ids, ct)).ToHashSet();
+        if (conFactura.Count == 0)
+            return (requests, []);
+
+        var restantes = new List<ProcesarPedidoMLRequest>();
+        var rechazadas = new List<GenerarRemitoMLResultado>();
+        foreach (var req in requests)
+        {
+            var conFacturaDelGrupo = req.VentaDetalle.ObtenerIdsGrupo().Where(id => conFactura.Contains(id.ToString())).ToList();
+            if (conFacturaDelGrupo.Count == 0)
+            {
+                restantes.Add(req);
+                continue;
+            }
+
+            logger.LogWarning(
+                "Venta {VentaMeliId} rechazada para remito: el carrito ya tiene factura en la(s) orden(es) {Ordenes}.",
+                req.VentaDetalle.VentaMeliId, string.Join(",", conFacturaDelGrupo));
+            rechazadas.Add(new GenerarRemitoMLResultado
+            {
+                VentaMeliId = req.VentaDetalle.VentaMeliId.ToString(),
+                Error = MensajeVentaConFactura
+            });
+        }
+
+        return (restantes, rechazadas);
+    }
+
+    private async Task<List<string>> ObtenerVentasConFacturaAsync(List<string> ventaMeliIds, CancellationToken ct)
+    {
+        if (ventaMeliIds.Count == 0) return [];
+
+        await using var conn = connectionFactory.Create();
+        await conn.OpenAsync(ct);
+
+        var conFactura = new List<string>();
+        var inParams = string.Join(",", ventaMeliIds.Select((_, i) => $"@id{i}"));
+
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = $@"
+            SELECT DISTINCT v.VentaMeliId
+            FROM Ventas_MercadoLibre v
+            INNER JOIN Facturas f ON v.Id = f.VentaId
+            WHERE v.VentaMeliId IN ({inParams})";
+        for (int i = 0; i < ventaMeliIds.Count; i++)
+        {
+            var p = cmd.CreateParameter();
+            p.ParameterName = $"@id{i}";
+            p.Value = ventaMeliIds[i];
+            cmd.Parameters.Add(p);
+        }
+
+        using var reader = await cmd.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+            conFactura.Add(reader["VentaMeliId"].ToString()!);
+
+        return conFactura;
+    }
 
     private async Task<ResultadoBloqueo> IntentarRegistrarProcesoAsync(List<string> ids, int usuarioId, CancellationToken ct)
     {
@@ -412,6 +531,8 @@ public class GenerarRemitoMLService(
                 DateTime fechaInicio = default;
 
                 using (var checkCmd = new SqlCommand(
+                    // UPDLOCK + HOLDLOCK: mantiene el rango bloqueado hasta el commit para que dos procesos
+                    // concurrentes no vean "0" a la vez e inserten ambos el bloqueo.
                     @"SELECT TOP 1 Estado, FechaInicio FROM ProcesosEnCurso WITH (UPDLOCK, HOLDLOCK)
                       WHERE Id = @Id AND Accion = @Accion AND Estado IN ('EnProceso', @Incierto)
                       ORDER BY FechaInicio DESC",
@@ -504,10 +625,6 @@ public class GenerarRemitoMLService(
             await cmd.ExecuteNonQueryAsync(ct);
         }
     }
-
-    // ─────────────────────────────────────────────
-    // Preparación de pedidos con billing + pedidoId
-    // ─────────────────────────────────────────────
 
     private async Task<List<PedidoMLDto>> PrepararPedidosConBillingAsync(List<ProcesarPedidoMLRequest> requests, CancellationToken ct)
     {
@@ -611,10 +728,6 @@ public class GenerarRemitoMLService(
         return paljetIds.Distinct().Count() == 1 ? paljetIds[0] : null;
     }
 
-    // ─────────────────────────────────────────────
-    // Llamada a Andretich + post-procesamiento
-    // ─────────────────────────────────────────────
-
     private async Task<List<GenerarRemitoMLResultado>> EnviarYProcesarRemitosAsync(
         List<PedidoMLDto> pedidos,
         List<ProcesarPedidoMLRequest> requests,
@@ -622,7 +735,20 @@ public class GenerarRemitoMLService(
         string usuarioLogueado,
         int accountId)
     {
+        // CancellationToken.None a partir de acá: cancelar una llamada en vuelo a Andretich/Paljet
+        // puede dejar un remito creado en Paljet sin registrar en Bambuk.
         var ct = CancellationToken.None;
+
+        if (configuration.GetValue<bool>("Workers:DryRun"))
+        {
+            logger.LogWarning("[DRY RUN] Se omite la llamada a Andretich. Ventas que se habrían procesado: {Ventas}",
+                string.Join(", ", requests.Select(r => r.VentaDetalle.VentaMeliId)));
+            return requests.Select(r => new GenerarRemitoMLResultado
+            {
+                VentaMeliId = r.VentaDetalle.VentaMeliId.ToString(),
+                EstadoProceso = "[DRY RUN] No se llamó a Andretich"
+            }).ToList();
+        }
 
         var pedidosFull = pedidos.Where(p => string.Equals(p.oCompra.TipoEntrega, "FULL", StringComparison.OrdinalIgnoreCase)).ToList();
         var pedidosResto = pedidos.Where(p => !string.Equals(p.oCompra.TipoEntrega, "FULL", StringComparison.OrdinalIgnoreCase)).ToList();
@@ -798,10 +924,6 @@ public class GenerarRemitoMLService(
         return resultados;
     }
 
-    // ─────────────────────────────────────────────
-    // Guardado en base
-    // ─────────────────────────────────────────────
-
     private async Task GuardarDetalleRemitoAsync(
         VentaDetalleMLDto venta,
         int? remitoId,
@@ -871,11 +993,16 @@ public class GenerarRemitoMLService(
                 tipoProcesamientoId = (int)result;
             }
 
+            var guardarOrdenes = await ColumnaOrdenesMLExisteAsync(sqlConn, transaction, ct);
+
             int remitoDbId;
-            using (var cmd = new SqlCommand(@"
-                INSERT INTO Remitos (VentaId, TipoProcesamientoId, NroRemito, UsuarioCreacion, Observaciones)
-                OUTPUT INSERTED.Id
-                VALUES (@VentaId, @TipoProcesamientoId, @NroRemito, @UsuarioCreacion, @Observaciones)",
+            using (var cmd = new SqlCommand(guardarOrdenes
+                ? @"INSERT INTO Remitos (VentaId, TipoProcesamientoId, NroRemito, UsuarioCreacion, Observaciones, OrdenesML)
+                    OUTPUT INSERTED.Id
+                    VALUES (@VentaId, @TipoProcesamientoId, @NroRemito, @UsuarioCreacion, @Observaciones, @OrdenesML)"
+                : @"INSERT INTO Remitos (VentaId, TipoProcesamientoId, NroRemito, UsuarioCreacion, Observaciones)
+                    OUTPUT INSERTED.Id
+                    VALUES (@VentaId, @TipoProcesamientoId, @NroRemito, @UsuarioCreacion, @Observaciones)",
                 sqlConn, transaction))
             {
                 cmd.Parameters.AddWithValue("@VentaId", ventaDbId);
@@ -883,6 +1010,8 @@ public class GenerarRemitoMLService(
                 cmd.Parameters.AddWithValue("@NroRemito", (object?)nroRemito ?? DBNull.Value);
                 cmd.Parameters.AddWithValue("@UsuarioCreacion", usuarioLogueado);
                 cmd.Parameters.AddWithValue("@Observaciones", remitoId.HasValue ? $"RemitoId Paljet: {remitoId.Value}" : DBNull.Value);
+                if (guardarOrdenes)
+                    cmd.Parameters.AddWithValue("@OrdenesML", ControlCarritoRemitoML.SerializarOrdenes(venta.ObtenerIdsGrupo()));
                 remitoDbId = (int)await cmd.ExecuteScalarAsync(ct)!;
             }
 
@@ -905,6 +1034,21 @@ public class GenerarRemitoMLService(
             transaction.Rollback();
             throw;
         }
+    }
+
+    // Solo se cachea el "sí": si la columna todavía no existe se vuelve a consultar en cada intento,
+    // así el cambio toma efecto apenas se corre el script sin reiniciar el worker.
+    private static volatile bool _columnaOrdenesMLExiste;
+
+    private static async Task<bool> ColumnaOrdenesMLExisteAsync(SqlConnection conn, SqlTransaction? transaction, CancellationToken ct)
+    {
+        if (_columnaOrdenesMLExiste)
+            return true;
+
+        using var cmd = new SqlCommand("SELECT COL_LENGTH('dbo.Remitos', 'OrdenesML')", conn, transaction);
+        var resultado = await cmd.ExecuteScalarAsync(ct);
+        _columnaOrdenesMLExiste = resultado is not null and not DBNull;
+        return _columnaOrdenesMLExiste;
     }
 
     private Task RegistrarMovimientoAsync(int idUsuario, string? nroRemito, bool esUnificada, CancellationToken ct) =>

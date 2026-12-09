@@ -8,13 +8,8 @@ public class JobClaimService(WorkerDbContext db, ILogger<JobClaimService> logger
 {
     private readonly string _workerId = $"{Environment.MachineName}-{Environment.ProcessId}";
 
-    /// <summary>
-    /// Intenta tomar un job pendiente del tipo indicado de forma atómica.
-    /// Devuelve null si no hay jobs disponibles.
-    /// </summary>
     public async Task<Job?> ClaimAsync(string tipo, CancellationToken ct)
     {
-        // UPDATE atómico: solo una instancia del worker puede tomar el mismo job
         var sql = """
             UPDATE TOP(1) Jobs
             SET Estado = {0}, WorkerId = {1}, FechaInicio = GETUTCDATE(), Intentos = Intentos + 1
@@ -50,7 +45,7 @@ public class JobClaimService(WorkerDbContext db, ILogger<JobClaimService> logger
         var job = await db.Jobs.FindAsync([jobId], ct);
         if (job is null) return;
 
-        // Si tiene reintentos disponibles, vuelve a Pendiente; si no, queda Fallido
+        // Si agotó los intentos queda Fallido, si no vuelve a Pendiente para reintento automático
         var nuevoEstado = job.Intentos < job.MaxIntentos ? JobEstado.Pendiente : JobEstado.Fallido;
 
         await db.Jobs
