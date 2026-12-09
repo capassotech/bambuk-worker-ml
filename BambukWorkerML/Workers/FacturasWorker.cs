@@ -1,3 +1,4 @@
+using BambukWorkerML.Handlers;
 using BambukWorkerML.Persistence.Entities;
 using BambukWorkerML.Services;
 
@@ -37,6 +38,7 @@ public class FacturasWorker(
     {
         await using var scope = scopeFactory.CreateAsyncScope();
         var claimService = scope.ServiceProvider.GetRequiredService<JobClaimService>();
+        var notifier = scope.ServiceProvider.GetRequiredService<BambukApiNotifier>();
 
         var job = await claimService.ClaimAsync(JobTipo.GenerarFactura, ct);
 
@@ -50,10 +52,16 @@ public class FacturasWorker(
 
         try
         {
+            var handler = scope.ServiceProvider.GetRequiredService<GenerarFacturaHandler>();
+            var resultado = await handler.EjecutarAsync(job, ct);
+
             await claimService.CompletarAsync(job.Id, ct);
+
+            await notifier.NotificarJobCompletadoAsync(job.Id, job.Tipo, job.VentaMeliId, job.UsuarioId, resultado, ct);
         }
         catch (Exception ex)
         {
+            logger.LogError(ex, "Error procesando job {JobId}", job.Id);
             await claimService.FallarAsync(job.Id, ex.Message, ct);
         }
     }

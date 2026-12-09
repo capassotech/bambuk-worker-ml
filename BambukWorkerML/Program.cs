@@ -1,7 +1,7 @@
 using BambukWorkerML.Handlers;
 using BambukWorkerML.Infrastructure;
-using Microsoft.Extensions.Options;
 using BambukWorkerML.Infrastructure.Andretich;
+using BambukWorkerML.Infrastructure.Facturas;
 using BambukWorkerML.Infrastructure.MercadoLibre;
 using BambukWorkerML.Infrastructure.MercadoLibre.Auth;
 using BambukWorkerML.Infrastructure.MercadoLibre.Ventas;
@@ -11,6 +11,7 @@ using BambukWorkerML.Persistence;
 using BambukWorkerML.Services;
 using BambukWorkerML.Workers;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
 using Serilog;
 
 var builder = Host.CreateApplicationBuilder(args);
@@ -66,12 +67,20 @@ builder.Services.AddHttpClient<ServiciosAndretichClient>(client =>
     client.DefaultRequestHeaders.Add("EmpID", empId);
 });
 
+builder.Services.AddScoped<JobClaimService>();
+
 builder.Services.AddScoped<GenerarRemitoMLService>();
 builder.Services.AddScoped<GenerarRemitoHandler>();
-builder.Services.AddScoped<JobClaimService>();
+
+builder.Services.AddScoped<GenerarFacturaMLService>();
+builder.Services.AddScoped<GenerarFacturaHandler>();
+
+builder.Services.AddScoped<ProcesarPedidoMLService>();
+builder.Services.AddScoped<ProcesarPedidoHandler>();
 
 builder.Services.AddHostedService<RemitosWorker>();
 builder.Services.AddHostedService<FacturasWorker>();
+builder.Services.AddHostedService<PedidosWorker>();
 
 var host = builder.Build();
 host.Run();

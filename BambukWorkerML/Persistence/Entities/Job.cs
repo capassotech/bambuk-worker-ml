@@ -29,4 +29,5 @@ public static class JobTipo
 {
     public const string GenerarRemito = "GenerarRemito";
     public const string GenerarFactura = "GenerarFactura";
+    public const string ProcesarPedido = "ProcesarPedido";
 }
